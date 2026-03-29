@@ -51,6 +51,8 @@ export interface InkCanvasProps {
   onAnimationComplete?: (elementId: string) => void;
   // Selection props
   selectedElementIds?: Set<string>;
+  selectedAdCreativeElementId?: string | null;
+  selectedAdCreativeSketchIds?: Set<string>;
   onSelectionChange?: (selectedIds: Set<string>) => void;
   onElementsMove?: (elementIds: Set<string>, dx: number, dy: number) => void;
   // Lasso selection intent props
@@ -81,6 +83,8 @@ export function InkCanvas({
   animationDuration = 500,
   onAnimationComplete,
   selectedElementIds,
+  selectedAdCreativeElementId,
+  selectedAdCreativeSketchIds,
   onSelectionChange,
   onElementsMove,
   selectionIntent,
@@ -357,21 +361,35 @@ export function InkCanvas({
         if (elapsed >= animationDuration) {
           // Animation complete
           completedAnimations.push(element.id);
-          renderElement(ctx, element);
+          renderElement(ctx, element, {
+            selectedAdCreativeElementId: selectedAdCreativeElementId ?? undefined,
+            selectedAdCreativeSketchIds,
+          });
         } else {
           // Animation in progress
           const progress = elapsed / animationDuration;
           if (element.type === 'shape') {
             // For shapes, use morph animation from source strokes to final shape
-            renderElement(ctx, element, { morphProgress: progress });
+            renderElement(ctx, element, {
+              morphProgress: progress,
+              selectedAdCreativeElementId: selectedAdCreativeElementId ?? undefined,
+              selectedAdCreativeSketchIds,
+            });
           } else {
             // For other elements, apply size multiplier
             const sizeMultiplier = getSizeMultiplier(animationStart, now);
-            renderElement(ctx, element, { strokeOptions: { sizeMultiplier } });
+            renderElement(ctx, element, {
+              strokeOptions: { sizeMultiplier },
+              selectedAdCreativeElementId: selectedAdCreativeElementId ?? undefined,
+              selectedAdCreativeSketchIds,
+            });
           }
         }
       } else {
-        renderElement(ctx, element);
+        renderElement(ctx, element, {
+          selectedAdCreativeElementId: selectedAdCreativeElementId ?? undefined,
+          selectedAdCreativeSketchIds,
+        });
       }
     }
 
@@ -401,7 +419,7 @@ export function InkCanvas({
     if (hasActiveAnimations || hasGenerating || hasActiveImageTransitions() || hasActiveTicTacToeAnimations()) {
       animationFrameRef.current = requestAnimationFrame(render);
     }
-  }, [noteElements, viewport, canvasSize, showDebugOverlay, animatingElements, animationDuration, getSizeMultiplier, onAnimationComplete, selectedElementIds]);
+  }, [noteElements, viewport, canvasSize, showDebugOverlay, animatingElements, animationDuration, getSizeMultiplier, onAnimationComplete, selectedElementIds, selectedAdCreativeElementId, selectedAdCreativeSketchIds]);
 
   // Render the overlay canvas (in-progress stroke and selection marquee)
   const renderOverlay = useCallback(() => {

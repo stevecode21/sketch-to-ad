@@ -15,6 +15,8 @@ export interface ElementRenderOptions {
   strokeOptions?: StrokeRenderOptions;
   // Morph animation progress for shapes (0 = source strokes, 1 = final shape)
   morphProgress?: number;
+  selectedAdCreativeElementId?: string;
+  selectedAdCreativeSketchIds?: Set<string>;
 }
 
 // Render any element type using the plugin registry
@@ -26,6 +28,8 @@ export function renderElement(
   registryRenderElement(ctx, element, {
     strokeOptions: options.strokeOptions,
     morphProgress: options.morphProgress,
+    selectedAdCreativeElementId: options.selectedAdCreativeElementId,
+    selectedAdCreativeSketchIds: options.selectedAdCreativeSketchIds,
   });
 }
 

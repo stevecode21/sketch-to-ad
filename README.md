@@ -30,6 +30,7 @@ You'll need a running instance of the recognition API. Set the URL in your `.env
 ### Running
 ```bash
 npm run dev      # Start dev server, accessible on the local network
+npm run dev:server # Start the local ad-edit backend proxy
 npm run build    # TypeScript compile + Vite production bundle
 npm run lint     # ESLint check
 npm run preview  # Preview production build locally
@@ -43,3 +44,19 @@ and sent to the handwriting recognition API. Recognized content is converted
 into interactive elements (text, shapes, TicTacToe grids, coordinate planes).
 
 See `docs/New element HOWTO.md` for a guide on adding new element types.
+
+## Sketch-to-Ad
+
+The app now includes an `Ad Creative` workflow for still-image ad edits:
+- import an ad image
+- sketch directly on top of the region you want to change
+- annotate each sketch with metadata in the Sketch-to-Ad panel
+- generate with OpenAI by default using a local crop edit pipeline
+- retry with the alternate OpenRouter FLUX model when needed
+
+For local development, start both the Vite app and the backend proxy:
+
+```bash
+npm run dev:server
+npm run dev
+```

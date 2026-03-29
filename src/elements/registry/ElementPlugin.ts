@@ -90,6 +90,8 @@ export interface RenderOptions {
   strokeOptions?: StrokeRenderOptions;
   // Morph animation progress for shapes (0 = source strokes, 1 = final shape)
   morphProgress?: number;
+  selectedAdCreativeElementId?: string;
+  selectedAdCreativeSketchIds?: Set<string>;
 }
 
 /**

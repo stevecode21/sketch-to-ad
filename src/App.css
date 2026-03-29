@@ -40,6 +40,10 @@
   padding: 6px 12px;
 }
 
+.toolbar-ad-utility {
+  top: 98px;
+}
+
 .toolbar h1 {
   margin: 0;
   font-size: 1rem;
@@ -211,4 +215,232 @@
   text-align: right;
   font-size: 0.8rem;
   color: #666;
+}
+
+.ad-creative-panel {
+  position: absolute;
+  top: 92px;
+  right: 16px;
+  width: min(360px, calc(100vw - 32px));
+  max-height: calc(100vh - 108px);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px;
+  background: rgba(255, 255, 255, 0.96);
+  border: 1px solid #dbe4ea;
+  border-radius: 12px;
+  box-shadow: 0 10px 24px rgba(15, 23, 42, 0.12);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  z-index: 100;
+}
+
+.ad-creative-panel-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.ad-creative-panel-header h2 {
+  margin: 0;
+  font-size: 1rem;
+  color: #0f172a;
+}
+
+.ad-creative-pill {
+  padding: 4px 8px;
+  border-radius: 999px;
+  background: #ecfeff;
+  color: #155e75;
+  font-size: 0.75rem;
+  text-transform: lowercase;
+}
+
+.ad-creative-instructions {
+  margin: 0;
+  color: #475569;
+  font-size: 0.84rem;
+  line-height: 1.45;
+}
+
+.ad-creative-subheader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ad-creative-subheader h3 {
+  margin: 0;
+  font-size: 0.86rem;
+  color: #0f172a;
+}
+
+.ad-creative-subheader span {
+  color: #64748b;
+  font-size: 0.76rem;
+}
+
+.ad-creative-sketches,
+.ad-creative-toolbox,
+.ad-creative-history {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ad-creative-sketch-list,
+.ad-creative-history-list {
+  display: flex;
+  gap: 8px;
+  overflow-x: auto;
+  padding-bottom: 2px;
+}
+
+.ad-creative-sketch-card,
+.ad-creative-history-card {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 88px;
+  padding: 10px;
+  border: 1px solid #dbe4ea;
+  border-radius: 10px;
+  background: #fff;
+  color: #334155;
+  text-align: left;
+}
+
+.ad-creative-sketch-card.active,
+.ad-creative-history-card.active {
+  border-color: #0f766e;
+  box-shadow: inset 0 0 0 1px #0f766e;
+}
+
+.ad-creative-sketch-card strong,
+.ad-creative-history-card span {
+  font-size: 0.78rem;
+}
+
+.ad-creative-sketch-card span {
+  color: #64748b;
+  font-size: 0.75rem;
+}
+
+.ad-creative-history-card img {
+  width: 72px;
+  height: 54px;
+  object-fit: cover;
+  border-radius: 6px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+}
+
+.ad-creative-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  color: #334155;
+  font-size: 0.82rem;
+}
+
+.ad-creative-field input,
+.ad-creative-field select,
+.ad-creative-field textarea {
+  width: 100%;
+  padding: 9px 10px;
+  border: 1px solid #cbd5e1;
+  border-radius: 9px;
+  background: #fff;
+  font: inherit;
+}
+
+.ad-creative-field textarea {
+  resize: vertical;
+}
+
+.ad-creative-empty {
+  margin: 0;
+  color: #64748b;
+  font-size: 0.8rem;
+}
+
+.ad-creative-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ad-creative-actions button {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.ad-creative-actions-primary {
+  position: sticky;
+  bottom: 0;
+  z-index: 1;
+  padding-top: 12px;
+  background: linear-gradient(to bottom, rgba(255, 255, 255, 0.82), rgba(255, 255, 255, 0.98) 24px);
+}
+
+.ad-creative-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  color: #64748b;
+  font-size: 0.78rem;
+}
+
+.ad-creative-error {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: #fef2f2;
+  color: #b91c1c;
+  font-size: 0.82rem;
+}
+
+.ad-creative-compare {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  padding: 0px 0px 100px 0px !important;
+}
+
+.ad-creative-compare figure {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ad-creative-compare img {
+  width: 100%;
+  aspect-ratio: 4 / 3;
+  object-fit: cover;
+  border-radius: 10px;
+  border: 1px solid #dbe4ea;
+  background: #f8fafc;
+}
+
+.ad-creative-compare figcaption {
+  color: #475569;
+  font-size: 0.78rem;
+}
+
+@media (max-width: 960px) {
+  .ad-creative-panel {
+    top: auto;
+    right: 12px;
+    bottom: 56px;
+    left: 12px;
+    width: auto;
+    max-height: 42vh;
+    overflow: auto;
+  }
 }

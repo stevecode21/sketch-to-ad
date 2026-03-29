@@ -5,10 +5,12 @@ import type { Viewport } from './canvas/ViewportManager';
 
 import type { NoteElements, Stroke, Element } from './types';
 import { createEmptyNote, supportsBackgroundColor, getElementStrokeColor, getElementBackgroundColor, setElementStrokeColor, setElementBackgroundColor } from './types';
-import { generateId, IDENTITY_MATRIX } from './types/primitives';
+import { boundingBoxFromOffsets, generateId, IDENTITY_MATRIX } from './types/primitives';
 import { createStrokeElement } from './elements/stroke/types';
 import type { ShapeElement } from './elements/shape/types';
 import { createSketchableImageElement } from './elements/sketchableimage/types';
+import type { AdCreativeElement } from './elements/adcreative/types';
+import { createAdCreativeElement } from './elements/adcreative/types';
 import { useUndoRedo, useUndoRedoKeyboard } from './state/useUndoRedo';
 import { getMostRecentCluster } from './recognition/StrokeClustering';
 // Import element plugins (auto-registers all plugins)
@@ -35,6 +37,17 @@ import { detectRectangleX, lastRectXRejection, type RectangleXResult } from './g
 import { createPaletteIntent } from './palette';
 import type { PaletteIntent, PaletteAction } from './palette';
 import { Toaster } from './toast/Toast';
+import { showToast } from './toast/Toast';
+import { pickImage } from './elements/image/imageLoader';
+import {
+  buildAdEditPrompt,
+  buildCampaignAdaptPrompt,
+  editAdImage,
+  optimizeAdEditRequest,
+  preloadImageDataUrl,
+  renderAdEditMask,
+} from './services/AdImageEditService';
+import { CAMPAIGN_ASSET_PRESETS, generateCampaignAssets } from './services/CampaignAssetService';
 import './App.css';
 
 
@@ -62,10 +75,47 @@ function loadSavedNote(): NoteElements {
     const saved = localStorage.getItem(STORAGE_KEY);
     if (saved) {
       const parsed = JSON.parse(saved);
-      if (parsed && Array.isArray(parsed.elements)) return parsed as NoteElements;
+      if (parsed && Array.isArray(parsed.elements)) {
+        return normalizeLoadedNote(parsed as NoteElements);
+      }
     }
   } catch { /* ignore */ }
   return { elements: [] };
+}
+
+function normalizeLoadedNote(note: NoteElements): NoteElements {
+  return {
+    ...note,
+    elements: note.elements.map(element => {
+      if (element.type !== 'adCreative') return element;
+
+      return {
+        ...element,
+        campaignVariantId: element.campaignVariantId,
+        campaignVariantLabel: element.campaignVariantLabel,
+        currentImageDataUrl: element.currentImageDataUrl || element.baseImageDataUrl,
+        currentGenerationId: element.currentGenerationId,
+        sketches: Array.isArray((element as Partial<AdCreativeElement>).sketches)
+          ? (element as AdCreativeElement).sketches.map(sketch => ({
+              ...sketch,
+              updatedAt: sketch.updatedAt ?? sketch.createdAt ?? Date.now(),
+            }))
+          : [],
+        generationHistory: Array.isArray((element as Partial<AdCreativeElement>).generationHistory)
+          ? (element as AdCreativeElement).generationHistory.map(entry => ({
+              ...entry,
+              pipeline: entry.pipeline ?? 'full-frame-edit',
+            }))
+          : [],
+        lastGeneration: element.lastGeneration
+          ? {
+              ...element.lastGeneration,
+              pipeline: element.lastGeneration.pipeline ?? 'full-frame-edit',
+            }
+          : undefined,
+      } satisfies AdCreativeElement;
+    }),
+  };
 }
 
 function loadSavedViewport(): Viewport | undefined {
@@ -229,6 +279,8 @@ function App() {
   const [currentTool, setCurrentTool] = useState<Tool>('pen');
   const [brushColor, setBrushColor] = useState('#000000');
   const [brushSize, setBrushSize] = useState(3);
+  const generationControllersRef = useRef(new Map<string, AbortController>());
+  const [selectedAdSketchIds, setSelectedAdSketchIds] = useState<Set<string>>(new Set());
 
   // Compute colors from selected elements
   const selectedElements = useMemo(() => {
@@ -236,6 +288,23 @@ function App() {
   }, [currentNote.elements, selectedElementIds]);
 
   const hasSelectedSketchImage = selectedElements.some(el => el.type === 'sketchableImage');
+  const selectedSingleAdCreative = useMemo(() => {
+    if (selectedElements.length !== 1) return null;
+    const element = selectedElements[0];
+    return element.type === 'adCreative' ? element as AdCreativeElement : null;
+  }, [selectedElements]);
+  const pendingSelectedAdSketches = useMemo(() => {
+    if (!selectedSingleAdCreative) return [];
+    return selectedSingleAdCreative.sketches.filter(sketch => !sketch.isApplied);
+  }, [selectedSingleAdCreative]);
+  const selectedPendingAdSketches = useMemo(() => {
+    return pendingSelectedAdSketches.filter(sketch => selectedAdSketchIds.has(sketch.id));
+  }, [pendingSelectedAdSketches, selectedAdSketchIds]);
+  const selectedAdSketch = useMemo(() => {
+    if (!selectedSingleAdCreative || pendingSelectedAdSketches.length === 0) return null;
+    if (selectedPendingAdSketches.length === 1) return selectedPendingAdSketches[0];
+    return selectedPendingAdSketches[0] ?? pendingSelectedAdSketches[0];
+  }, [pendingSelectedAdSketches, selectedPendingAdSketches, selectedSingleAdCreative]);
 
   const selectionStrokeColor = useMemo((): number | 'mixed' | undefined => {
     if (selectedElements.length === 0) return undefined;
@@ -270,7 +339,11 @@ function App() {
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       // Don't trigger if typing in an input
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement) {
+      if (
+        e.target instanceof HTMLInputElement ||
+        e.target instanceof HTMLSelectElement ||
+        e.target instanceof HTMLTextAreaElement
+      ) {
         return;
       }
 
@@ -326,6 +399,50 @@ function App() {
     });
   }, [selectedElementIds, currentNote, setCurrentNote]);
 
+  useEffect(() => {
+    const controllers = generationControllersRef.current;
+    return () => {
+      for (const controller of controllers.values()) {
+        controller.abort();
+      }
+      controllers.clear();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!selectedSingleAdCreative) {
+      setSelectedAdSketchIds(new Set());
+      return;
+    }
+
+    const pendingSketches = selectedSingleAdCreative.sketches.filter(sketch => !sketch.isApplied);
+    if (pendingSketches.length === 0) {
+      setSelectedAdSketchIds(new Set());
+      return;
+    }
+
+    setSelectedAdSketchIds(prev => {
+      const next = new Set(Array.from(prev).filter(id => pendingSketches.some(sketch => sketch.id === id)));
+      if (next.size === 0) {
+        next.add(pendingSketches[pendingSketches.length - 1].id);
+      }
+      return next;
+    });
+  }, [selectedSingleAdCreative]);
+
+  const updateElementById = useCallback((
+    elementId: string,
+    updater: (element: Element) => Element
+  ) => {
+    const note = currentNoteRef.current;
+    setCurrentNote({
+      ...note,
+      elements: note.elements.map(element => (
+        element.id === elementId ? updater(element) : element
+      )),
+    });
+  }, [setCurrentNote]);
+
   // Viewport state for persistence
   const [savedViewport] = useState<Viewport | undefined>(loadSavedViewport);
   const viewportRef = useRef<Viewport | undefined>(savedViewport);
@@ -380,6 +497,10 @@ function App() {
     setSelectionIntent(null); // Clear lasso selection intent
     setDisambiguationIntent(null); // Clear disambiguation intent
     setPaletteIntent(null); // Clear palette intent
+    for (const controller of generationControllersRef.current.values()) {
+      controller.abort();
+    }
+    generationControllersRef.current.clear();
     localStorage.removeItem(STORAGE_KEY);
     localStorage.removeItem(VIEWPORT_STORAGE_KEY);
     debugLog.action('Created new note');
@@ -401,6 +522,511 @@ function App() {
     });
     setSelectedElementIds(new Set([element.id]));
   }, [setCurrentNote]);
+
+  const handleAddAdCreative = useCallback(async () => {
+    const result = await pickImage('gallery');
+    if (!result) return;
+
+    const note = currentNoteRef.current;
+    const centerX = Math.max(24, window.innerWidth / 2 - 340);
+    const centerY = Math.max(24, window.innerHeight / 2 - 280);
+    const element = createAdCreativeElement(
+      {
+        left: centerX,
+        top: centerY,
+        right: centerX + 520,
+        bottom: centerY + 360,
+      },
+      result.dataUrl,
+      result.width,
+      result.height,
+      520,
+      360
+    );
+
+    setCurrentNote({
+      ...note,
+      elements: [...note.elements, element],
+    });
+    setSelectedElementIds(new Set([element.id]));
+  }, [setCurrentNote]);
+
+  const createCampaignVariantElements = useCallback((
+    assets: Array<{ preset: { id: string; label: string; width: number; height: number }; dataUrl: string }>,
+    anchorElement: AdCreativeElement
+  ) => {
+    const baseX = anchorElement.transform.values[6];
+    const baseY = anchorElement.transform.values[7];
+    const startX = baseX + anchorElement.displayWidth + 48;
+    const startY = baseY;
+    const columns = 2;
+    const horizontalGap = 32;
+    const verticalGap = 28;
+
+    return assets.map((asset, index) => {
+      const maxWidth = asset.preset.height <= 120 ? 320 : 220;
+      const maxHeight = asset.preset.height <= 120 ? 120 : 220;
+      const displayScale = Math.min(maxWidth / asset.preset.width, maxHeight / asset.preset.height);
+      const targetWidth = Math.max(96, Math.round(asset.preset.width * displayScale));
+      const targetHeight = Math.max(40, Math.round(asset.preset.height * displayScale));
+      const col = index % columns;
+      const row = Math.floor(index / columns);
+      const left = startX + (col * (320 + horizontalGap));
+      const top = startY + (row * (220 + verticalGap));
+
+      const element = createAdCreativeElement(
+        {
+          left,
+          top,
+          right: left + targetWidth,
+          bottom: top + targetHeight,
+        },
+        asset.dataUrl,
+        asset.preset.width,
+        asset.preset.height,
+        targetWidth,
+        targetHeight
+      );
+
+      return {
+        ...element,
+        transform: {
+          values: [1, 0, 0, 0, 1, 0, left, top, 1],
+        },
+        displayWidth: targetWidth,
+        displayHeight: targetHeight,
+        campaignVariantId: asset.preset.id,
+        campaignVariantLabel: asset.preset.label,
+      };
+    });
+  }, []);
+
+  const handleGenerateCampaignAssets = useCallback(async () => {
+    if (!selectedSingleAdCreative) return;
+
+    try {
+      const generatedAssets = await generateCampaignAssets(selectedSingleAdCreative.currentImageDataUrl);
+      await Promise.all(generatedAssets.map(asset => preloadImageDataUrl(asset.dataUrl)));
+      const newElements = createCampaignVariantElements(generatedAssets, selectedSingleAdCreative);
+
+      const note = currentNoteRef.current;
+      setCurrentNote({
+        ...note,
+        elements: [...note.elements, ...newElements],
+      });
+      setSelectedElementIds(new Set(newElements[0] ? [newElements[0].id] : []));
+      showToast(`Generated ${newElements.length} campaign assets`);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Failed to generate campaign assets';
+      showToast(message);
+    }
+  }, [createCampaignVariantElements, selectedSingleAdCreative, setCurrentNote]);
+
+  const handleGenerateCampaignAssetsWithAI = useCallback(async () => {
+    if (!selectedSingleAdCreative) return;
+
+    updateElementById(selectedSingleAdCreative.id, candidate => {
+      if (candidate.type !== 'adCreative') return candidate;
+      return {
+        ...candidate,
+        isGenerating: true,
+        generationError: undefined,
+      };
+    });
+
+    try {
+      const totalStartedAt = performance.now();
+      const assets: Array<{ preset: typeof CAMPAIGN_ASSET_PRESETS[number]; dataUrl: string }> = [];
+      for (const preset of CAMPAIGN_ASSET_PRESETS) {
+        const presetStartedAt = performance.now();
+        debugLog.info('Campaign AI adapt: starting preset', {
+          elementId: selectedSingleAdCreative.id.slice(0, 8),
+          preset: preset.label,
+          width: preset.width,
+          height: preset.height,
+        });
+
+        const optimizeStartedAt = performance.now();
+        const optimizedRequest = await optimizeAdEditRequest({
+          sourceImageDataUrl: selectedSingleAdCreative.currentImageDataUrl,
+          prompt: buildCampaignAdaptPrompt(preset.label, preset.width, preset.height),
+          provider: 'openai',
+          pipeline: 'full-frame-edit',
+          fullImageWidth: selectedSingleAdCreative.naturalWidth,
+          fullImageHeight: selectedSingleAdCreative.naturalHeight,
+        });
+        const optimizeDurationMs = Math.round(performance.now() - optimizeStartedAt);
+
+        const requestStartedAt = performance.now();
+        const result = await editAdImage(optimizedRequest);
+        const requestDurationMs = Math.round(performance.now() - requestStartedAt);
+
+        const preloadStartedAt = performance.now();
+        await preloadImageDataUrl(result.imageDataUrl);
+        const preloadDurationMs = Math.round(performance.now() - preloadStartedAt);
+
+        debugLog.info('Campaign AI adapt: completed preset', {
+          elementId: selectedSingleAdCreative.id.slice(0, 8),
+          preset: preset.label,
+          optimizeDurationMs,
+          requestDurationMs,
+          preloadDurationMs,
+          totalPresetDurationMs: Math.round(performance.now() - presetStartedAt),
+          provider: result.provider,
+          model: result.model,
+          latencyMs: result.latencyMs,
+        });
+        assets.push({
+          preset,
+          dataUrl: result.imageDataUrl,
+        });
+      }
+
+      const newElements = createCampaignVariantElements(assets, selectedSingleAdCreative);
+      const note = currentNoteRef.current;
+      setCurrentNote({
+        ...note,
+        elements: note.elements.map(element => (
+          element.id === selectedSingleAdCreative.id && element.type === 'adCreative'
+            ? { ...element, isGenerating: false, generationError: undefined }
+            : element
+        )).concat(newElements),
+      });
+      setSelectedElementIds(new Set(newElements[0] ? [newElements[0].id] : []));
+      debugLog.info('Campaign AI adapt: completed all presets', {
+        elementId: selectedSingleAdCreative.id.slice(0, 8),
+        count: assets.length,
+        totalDurationMs: Math.round(performance.now() - totalStartedAt),
+      });
+      showToast(`Generated ${newElements.length} AI-adapted campaign assets`);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Failed to generate AI campaign assets';
+      updateElementById(selectedSingleAdCreative.id, candidate => {
+        if (candidate.type !== 'adCreative') return candidate;
+        return {
+          ...candidate,
+          isGenerating: false,
+          generationError: message,
+        };
+      });
+      showToast(message);
+    }
+  }, [createCampaignVariantElements, selectedSingleAdCreative, setCurrentNote, updateElementById]);
+
+  const buildRegionFromStrokes = useCallback((strokes: Stroke[]) => {
+    const points = strokes.flatMap(stroke => stroke.inputs.inputs.map(input => ({ x: input.x, y: input.y })));
+    return points.length > 0 ? boundingBoxFromOffsets(points) ?? undefined : undefined;
+  }, []);
+
+  const updateSelectedAdSketch = useCallback((
+    sketchId: string,
+    updater: (sketch: AdCreativeElement['sketches'][number]) => AdCreativeElement['sketches'][number]
+  ) => {
+    if (!selectedSingleAdCreative) return;
+
+    updateElementById(selectedSingleAdCreative.id, candidate => {
+      if (candidate.type !== 'adCreative') return candidate;
+      return {
+        ...candidate,
+        sketches: candidate.sketches.map(sketch => (
+          sketch.id === sketchId ? updater(sketch) : sketch
+        )),
+      };
+    });
+  }, [selectedSingleAdCreative, updateElementById]);
+
+  const toggleAdSketchSelection = useCallback((sketchId: string) => {
+    setSelectedAdSketchIds(prev => {
+      const next = new Set(prev);
+      if (next.has(sketchId)) {
+        next.delete(sketchId);
+      } else {
+        next.add(sketchId);
+      }
+      return next;
+    });
+  }, []);
+
+  const handleGroupSelectedSketches = useCallback(() => {
+    if (!selectedSingleAdCreative || selectedPendingAdSketches.length < 2) return;
+
+    const sorted = [...selectedPendingAdSketches].sort((a, b) => a.createdAt - b.createdAt);
+    const primary = sorted[0];
+    const mergedStrokeIds = new Set(sorted.map(sketch => sketch.id));
+
+    updateElementById(selectedSingleAdCreative.id, candidate => {
+      if (candidate.type !== 'adCreative') return candidate;
+
+      return {
+        ...candidate,
+        sketches: [
+          ...candidate.sketches.filter(sketch => !mergedStrokeIds.has(sketch.id)),
+          {
+            ...primary,
+            id: generateId(),
+            strokes: sorted.flatMap(sketch => sketch.strokes),
+            label: primary.label || sorted.map(sketch => sketch.label).find(Boolean) || '',
+            material: primary.material || sorted.map(sketch => sketch.material).find(Boolean) || '',
+            notes: [primary.notes, ...sorted.slice(1).map(sketch => sketch.notes)].filter(Boolean).join(' | '),
+            createdAt: sorted[0].createdAt,
+            updatedAt: Date.now(),
+            isApplied: false,
+          },
+        ],
+      };
+    });
+
+    setSelectedAdSketchIds(new Set());
+  }, [selectedPendingAdSketches, selectedSingleAdCreative, updateElementById]);
+
+  const handleUngroupSelectedSketch = useCallback(() => {
+    if (!selectedSingleAdCreative || selectedPendingAdSketches.length !== 1) return;
+    const sketch = selectedPendingAdSketches[0];
+    if (sketch.strokes.length <= 1) return;
+
+    updateElementById(selectedSingleAdCreative.id, candidate => {
+      if (candidate.type !== 'adCreative') return candidate;
+
+      return {
+        ...candidate,
+        sketches: [
+          ...candidate.sketches.filter(item => item.id !== sketch.id),
+          ...sketch.strokes.map((stroke, index) => ({
+            ...sketch,
+            id: generateId(),
+            strokes: [stroke],
+            label: sketch.label && sketch.strokes.length > 1 ? `${sketch.label} ${index + 1}` : sketch.label,
+            createdAt: sketch.createdAt + index,
+            updatedAt: Date.now(),
+            isApplied: false,
+          })),
+        ],
+      };
+    });
+
+    setSelectedAdSketchIds(new Set());
+  }, [selectedPendingAdSketches, selectedSingleAdCreative, updateElementById]);
+
+  const runAdCreativeGeneration = useCallback(async (
+    elementId: string,
+    provider: 'openai' | 'openrouter'
+  ) => {
+    const note = currentNoteRef.current;
+    const element = note.elements.find(
+      (candidate): candidate is AdCreativeElement => candidate.id === elementId && candidate.type === 'adCreative'
+    );
+
+    if (!element) return;
+
+    const sketchesForRequest = element.sketches.filter(sketch => !sketch.isApplied);
+    const strokesForRequest = sketchesForRequest.flatMap(sketch => sketch.strokes);
+    if (sketchesForRequest.length === 0 || strokesForRequest.length === 0) {
+      debugLog.warn('AdCreative: generation skipped because no sketch strokes are available', {
+        elementId: element.id.slice(0, 8),
+      });
+      showToast('Sketch on the image to generate an edit');
+      return;
+    }
+
+    const sketchContext = sketchesForRequest.map((sketch, index) => {
+      const parts = [
+        `Sketch ${index + 1}`,
+        `kind=${sketch.kind}`,
+      ];
+      if (sketch.label.trim()) parts.push(`label=${sketch.label.trim()}`);
+      if (sketch.material.trim()) parts.push(`material=${sketch.material.trim()}`);
+      if (sketch.notes.trim()) parts.push(`notes=${sketch.notes.trim()}`);
+      return parts.join(', ');
+    }).join('. ');
+
+    const internalPrompt = buildAdEditPrompt(sketchContext);
+    const maskDataUrl = renderAdEditMask(
+      strokesForRequest,
+      element.naturalWidth,
+      element.naturalHeight
+    );
+    const region = buildRegionFromStrokes(strokesForRequest);
+      debugLog.info('AdCreative: starting generation', {
+        elementId: element.id.slice(0, 8),
+        provider,
+        strokeCount: strokesForRequest.length,
+        sketchCount: sketchesForRequest.length,
+        hasMask: !!maskDataUrl,
+        hasRegion: !!region,
+      });
+
+    const existingController = generationControllersRef.current.get(elementId);
+    if (existingController) {
+      existingController.abort();
+    }
+
+    const controller = new AbortController();
+    generationControllersRef.current.set(elementId, controller);
+
+    updateElementById(elementId, candidate => {
+      if (candidate.type !== 'adCreative') return candidate;
+      return {
+        ...candidate,
+        prompt: internalPrompt,
+        isGenerating: true,
+        generationError: undefined,
+      };
+    });
+
+    try {
+      const generationStartedAt = performance.now();
+      const optimizedRequest = await optimizeAdEditRequest({
+        sourceImageDataUrl: element.currentImageDataUrl || element.baseImageDataUrl,
+        maskDataUrl,
+        prompt: internalPrompt,
+        region,
+        provider,
+        pipeline: 'full-frame-edit',
+        fullImageWidth: element.naturalWidth,
+        fullImageHeight: element.naturalHeight,
+      });
+      const optimizeDurationMs = Math.round(performance.now() - generationStartedAt);
+
+      const requestStartedAt = performance.now();
+      const result = await editAdImage(optimizedRequest, controller.signal);
+      const requestDurationMs = Math.round(performance.now() - requestStartedAt);
+      const finalImageDataUrl = result.imageDataUrl;
+
+      const preloadStartedAt = performance.now();
+      await preloadImageDataUrl(finalImageDataUrl);
+      const preloadDurationMs = Math.round(performance.now() - preloadStartedAt);
+
+      debugLog.info('AdCreative: generation stage timings', {
+        elementId: element.id.slice(0, 8),
+        provider: result.provider,
+        model: result.model,
+        optimizeDurationMs,
+        requestDurationMs,
+        preloadDurationMs,
+        totalDurationMs: Math.round(performance.now() - generationStartedAt),
+        sourceLength: optimizedRequest.sourceCropDataUrl?.length ?? optimizedRequest.sourceImageDataUrl.length,
+        maskLength: optimizedRequest.maskDataUrl?.length ?? 0,
+      });
+
+      updateElementById(elementId, candidate => {
+        if (candidate.type !== 'adCreative') return candidate;
+        const historyEntryId = generateId();
+        return {
+          ...candidate,
+          prompt: internalPrompt,
+          currentImageDataUrl: finalImageDataUrl,
+          currentGenerationId: historyEntryId,
+          generationHistory: [
+            ...candidate.generationHistory,
+            {
+              id: historyEntryId,
+              imageDataUrl: finalImageDataUrl,
+              provider: result.provider,
+              model: result.model,
+              generatedAt: Date.now(),
+              latencyMs: result.latencyMs,
+              sourceSketchIds: sketchesForRequest.map(sketch => sketch.id),
+              pipeline: result.pipeline,
+              cropBox: result.cropBox,
+            },
+          ],
+          sketches: candidate.sketches.map(sketch => (
+            sketchesForRequest.some(item => item.id === sketch.id)
+              ? { ...sketch, isApplied: true }
+              : sketch
+          )),
+          isGenerating: false,
+          generationError: undefined,
+          lastGeneration: {
+            provider: result.provider,
+            model: result.model,
+            generatedAt: Date.now(),
+            latencyMs: result.latencyMs,
+            pipeline: result.pipeline,
+          },
+        };
+      });
+      showToast(provider === 'openai' ? 'Ad edit generated with OpenAI' : 'Ad edit generated with OpenRouter FLUX');
+    } catch (error) {
+      if (error instanceof DOMException && error.name === 'AbortError') {
+        debugLog.warn('AdCreative: generation aborted', {
+          elementId: element.id.slice(0, 8),
+          provider,
+        });
+        return;
+      }
+
+      const message = error instanceof Error ? error.message : 'Ad edit failed';
+      debugLog.error('AdCreative: generation failed', {
+        elementId: element.id.slice(0, 8),
+        provider,
+        message,
+      });
+      updateElementById(elementId, candidate => {
+        if (candidate.type !== 'adCreative') return candidate;
+        return {
+          ...candidate,
+          prompt: internalPrompt,
+          isGenerating: false,
+          generationError: message,
+        };
+      });
+      showToast(message);
+    } finally {
+      generationControllersRef.current.delete(elementId);
+    }
+  }, [buildRegionFromStrokes, updateElementById]);
+
+  const handleClearAdCreativeEdits = useCallback(() => {
+    if (!selectedSingleAdCreative) return;
+    updateElementById(selectedSingleAdCreative.id, candidate => {
+      if (candidate.type !== 'adCreative') return candidate;
+      return {
+        ...candidate,
+        sketches: candidate.sketches.filter(sketch => sketch.isApplied),
+        generationError: undefined,
+      };
+    });
+    setSelectedAdSketchIds(new Set());
+  }, [selectedSingleAdCreative, updateElementById]);
+
+  const handleResetAdCreativeImage = useCallback(() => {
+    if (!selectedSingleAdCreative) return;
+    updateElementById(selectedSingleAdCreative.id, candidate => {
+      if (candidate.type !== 'adCreative') return candidate;
+      return {
+        ...candidate,
+        currentImageDataUrl: candidate.baseImageDataUrl,
+        currentGenerationId: undefined,
+        generationError: undefined,
+      };
+    });
+    showToast('Reverted to the original ad image');
+  }, [selectedSingleAdCreative, updateElementById]);
+
+  const handleSelectGeneratedImage = useCallback((imageId?: string) => {
+    if (!selectedSingleAdCreative) return;
+
+    updateElementById(selectedSingleAdCreative.id, candidate => {
+      if (candidate.type !== 'adCreative') return candidate;
+      if (!imageId) {
+        return {
+          ...candidate,
+          currentImageDataUrl: candidate.baseImageDataUrl,
+          currentGenerationId: undefined,
+        };
+      }
+
+      const version = candidate.generationHistory.find(item => item.id === imageId);
+      if (!version) return candidate;
+
+      return {
+        ...candidate,
+        currentImageDataUrl: version.imageDataUrl,
+        currentGenerationId: version.id,
+      };
+    });
+  }, [selectedSingleAdCreative, updateElementById]);
 
   // Process a batch of strokes (after debounce window)
   const processStrokes = useCallback(async (strokes: Stroke[]) => {
@@ -1034,6 +1660,8 @@ function App() {
           animationDuration={STROKE_ANIMATION_DURATION}
           onAnimationComplete={handleAnimationComplete}
           selectedElementIds={selectedElementIds}
+          selectedAdCreativeElementId={selectedSingleAdCreative?.id ?? null}
+          selectedAdCreativeSketchIds={selectedAdSketchIds}
           onSelectionChange={handleSelectionChange}
           onElementsMove={handleElementsMove}
           selectionIntent={selectionIntent}
@@ -1118,6 +1746,17 @@ function App() {
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
               <path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/>
               <circle cx="12" cy="12" r="4"/>
+            </svg>
+          </button>
+          <button
+            onClick={handleAddAdCreative}
+            title="Import ad image for sketch-to-ad editing"
+          >
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <rect x="3" y="4" width="18" height="14" rx="2" />
+              <path d="M7 14c1.5-2 2.5-3 4-3 1.2 0 2 .6 3.2 2l2.8 3" />
+              <circle cx="9" cy="9" r="1.5" />
+              <path d="M5 20h14" />
             </svg>
           </button>
         </div>
@@ -1243,6 +1882,216 @@ function App() {
             </select>
           </label>
         </div>
+      )}
+
+      {selectedSingleAdCreative && (
+        <div className="toolbar toolbar-secondary toolbar-ad-utility">
+          <span>Sketch utilities</span>
+          <button
+            onClick={handleGroupSelectedSketches}
+            disabled={selectedPendingAdSketches.length < 2}
+          >
+            Group selected
+          </button>
+          <button
+            onClick={handleUngroupSelectedSketch}
+            disabled={selectedPendingAdSketches.length !== 1 || selectedPendingAdSketches[0].strokes.length <= 1}
+          >
+            Ungroup selected
+          </button>
+          <span>{selectedPendingAdSketches.length} selected</span>
+        </div>
+      )}
+
+      {selectedSingleAdCreative && (
+        <aside className="ad-creative-panel">
+          <div className="ad-creative-panel-header">
+            <h2>Sketch-to-Ad</h2>
+            {selectedSingleAdCreative.lastGeneration && (
+              <span className="ad-creative-pill">
+                {selectedSingleAdCreative.lastGeneration.provider} · {selectedSingleAdCreative.lastGeneration.model}
+              </span>
+            )}
+          </div>
+
+          <p className="ad-creative-instructions">
+            Sketch directly on the ad, then press Generate when you are done. Only pressing Generate sends the sketch to OpenAI.
+          </p>
+
+          <div className="ad-creative-sketches">
+            <div className="ad-creative-subheader">
+              <h3>Sketches</h3>
+              <span>{pendingSelectedAdSketches.length} pending</span>
+            </div>
+            {pendingSelectedAdSketches.length === 0 ? (
+              <p className="ad-creative-empty">Draw on the ad to create a sketch entry with its own attributes.</p>
+            ) : (
+              <div className="ad-creative-sketch-list">
+                {pendingSelectedAdSketches.map((sketch, index) => (
+                  <button
+                    key={sketch.id}
+                    className={`ad-creative-sketch-card ${selectedAdSketchIds.has(sketch.id) ? 'active' : ''}`}
+                    onClick={() => toggleAdSketchSelection(sketch.id)}
+                  >
+                    <strong>Sketch {index + 1}</strong>
+                    <span>{sketch.label.trim() || sketch.kind}</span>
+                    <span>{sketch.strokes.length} stroke{sketch.strokes.length === 1 ? '' : 's'}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {selectedAdSketch && (
+            <div className="ad-creative-toolbox">
+              <div className="ad-creative-subheader">
+                <h3>Sketch toolbox</h3>
+                <span>{selectedAdSketch.kind}</span>
+              </div>
+
+              <label className="ad-creative-field">
+                <span>Label</span>
+                <input
+                  type="text"
+                  value={selectedAdSketch.label}
+                  onChange={(e) => updateSelectedAdSketch(selectedAdSketch.id, sketch => ({
+                    ...sketch,
+                    label: e.target.value,
+                  }))}
+                  placeholder="Ice cubes, bottle cap, product pack"
+                />
+              </label>
+
+              <label className="ad-creative-field">
+                <span>Kind</span>
+                <select
+                  value={selectedAdSketch.kind}
+                  onChange={(e) => updateSelectedAdSketch(selectedAdSketch.id, sketch => ({
+                    ...sketch,
+                    kind: e.target.value as AdCreativeElement['sketches'][number]['kind'],
+                  }))}
+                >
+                  <option value="object">Object</option>
+                  <option value="prop">Prop</option>
+                  <option value="background">Background</option>
+                  <option value="text-zone">Text zone</option>
+                  <option value="product-placement">Product placement</option>
+                </select>
+              </label>
+
+              <label className="ad-creative-field">
+                <span>Material / look</span>
+                <input
+                  type="text"
+                  value={selectedAdSketch.material}
+                  onChange={(e) => updateSelectedAdSketch(selectedAdSketch.id, sketch => ({
+                    ...sketch,
+                    material: e.target.value,
+                  }))}
+                  placeholder="Clear ice, brushed metal, matte cardboard"
+                />
+              </label>
+
+              <label className="ad-creative-field">
+                <span>Notes</span>
+                <textarea
+                  value={selectedAdSketch.notes}
+                  onChange={(e) => updateSelectedAdSketch(selectedAdSketch.id, sketch => ({
+                    ...sketch,
+                    notes: e.target.value,
+                  }))}
+                  rows={3}
+                  placeholder="Small pieces around the bottle neck, slightly translucent"
+                />
+              </label>
+            </div>
+          )}
+
+          <div className="ad-creative-actions ad-creative-actions-primary">
+            <button
+              onClick={() => void runAdCreativeGeneration(selectedSingleAdCreative.id, 'openai')}
+              disabled={selectedSingleAdCreative.isGenerating}
+            >
+              Generate
+            </button>
+            <button
+              onClick={() => void runAdCreativeGeneration(selectedSingleAdCreative.id, 'openrouter')}
+              disabled={selectedSingleAdCreative.isGenerating}
+            >
+              Try alternate model
+            </button>
+            <button onClick={() => setShowDebug(true)}>
+              Show debug log
+            </button>
+          </div>
+
+          <div className="ad-creative-actions">
+            <button
+              onClick={() => void handleGenerateCampaignAssets()}
+              disabled={selectedSingleAdCreative.isGenerating}
+            >
+              Generate campaign sizes
+            </button>
+            <button
+              onClick={() => void handleGenerateCampaignAssetsWithAI()}
+              disabled={selectedSingleAdCreative.isGenerating}
+            >
+              AI adapt campaign sizes
+            </button>
+            <button onClick={handleClearAdCreativeEdits}>Clear edit strokes</button>
+            <button onClick={handleResetAdCreativeImage}>Revert to base</button>
+          </div>
+
+          {selectedSingleAdCreative.generationError && (
+            <p className="ad-creative-error">{selectedSingleAdCreative.generationError}</p>
+          )}
+
+          <div className="ad-creative-meta">
+            <span>{selectedSingleAdCreative.isGenerating ? 'Generating from sketch...' : 'Waiting for Generate'}</span>
+            <span>Pending sketches: {pendingSelectedAdSketches.length}</span>
+            <span>Campaign presets: {CAMPAIGN_ASSET_PRESETS.length}</span>
+            {selectedSingleAdCreative.lastGeneration?.latencyMs !== undefined && (
+              <span>Last latency: {selectedSingleAdCreative.lastGeneration.latencyMs} ms</span>
+            )}
+          </div>
+
+          <div className="ad-creative-history">
+            <div className="ad-creative-subheader">
+              <h3>Image timeline</h3>
+              <span>{selectedSingleAdCreative.generationHistory.length + 1} versions</span>
+            </div>
+            <div className="ad-creative-history-list">
+              <button
+                className={`ad-creative-history-card ${selectedSingleAdCreative.currentGenerationId === undefined ? 'active' : ''}`}
+                onClick={() => handleSelectGeneratedImage(undefined)}
+              >
+                <img src={selectedSingleAdCreative.baseImageDataUrl} alt="Original ad" />
+                <span>Base</span>
+              </button>
+              {selectedSingleAdCreative.generationHistory.map((entry, index) => (
+                <button
+                  key={entry.id}
+                  className={`ad-creative-history-card ${selectedSingleAdCreative.currentGenerationId === entry.id ? 'active' : ''}`}
+                  onClick={() => handleSelectGeneratedImage(entry.id)}
+                >
+                  <img src={entry.imageDataUrl} alt={`Generated version ${index + 1}`} />
+                  <span>v{index + 1}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="ad-creative-compare">
+            <figure>
+              <img src={selectedSingleAdCreative.baseImageDataUrl} alt="Original ad" />
+              <figcaption>Before</figcaption>
+            </figure>
+            <figure>
+              <img src={selectedSingleAdCreative.currentImageDataUrl} alt="Generated ad" />
+              <figcaption>After</figcaption>
+            </figure>
+          </div>
+        </aside>
       )}
 
       <Toaster />
